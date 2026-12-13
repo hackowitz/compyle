@@ -1,0 +1,4 @@
+[MASTER]
+ignore=CVS,.git,.venv
+ignore-paths=llvm-project/(?!build(?:/tools(?:/mlir(?:/python_packages(?:/.*)?)?)?)?$).*
+extension-pkg-allow-list=mlir._mlir_libs
