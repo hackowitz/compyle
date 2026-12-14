@@ -7,6 +7,7 @@ import rich
 
 from .dialect import Python, PyObject
 
+
 class MLIRVisitor(ast.NodeVisitor):
 
     env: dict[str, ir.Value]
