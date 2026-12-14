@@ -38,35 +38,33 @@ class MLIRVisitor(ast.NodeVisitor):
         raise ValueError(f"unowned op: {ir.InsertionPoint.current.block.owner.name}")
 
     def get_carried_names(self, *nodes: ast.AST) -> set[str]:
-        return (
-            set(
-                target.id
-                for node in nodes
-                for child in ast.walk(node)
-                if isinstance(child, ast.Assign)
-                for target in child.targets
-            )
-            | set(
-                child.target.id
-                for node in nodes
-                for child in ast.walk(node)
-                if isinstance(child, ast.AugAssign)
-            )
-        ) & set(
-            self.env
-        )  # only include vars defined outside loop
+        """Names defined outside loop but used inside loop."""
+
+        return set(
+            child.id
+            for node in nodes
+            for child in ast.walk(node)
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+        ).intersection(self.env)
 
     ##% visitors %##
 
     def visit_AnnAssign(self, node):
-        if node.value is not None:
-            self.env[target.id] = value
-        # TODOL what about type hints?
+        if node.value is not None:  # TODO: what about type hints?
+            self.assign_target(node.target, self.visit(node.value))
 
     def visit_Assign(self, node):
         value = self.visit(node.value)
         for target in node.targets:
+            self.assign_target(target, value)
+
+    def assign_target(self, target: ast.AST, value):
+        if isinstance(target, ast.Name):
             self.env[target.id] = value
+        elif isinstance(target, (ast.List, ast.Tuple)):
+            value = iter(value)  # Or die trying. Don't assign non-primitives yet
+            for element, item in zip(target.elts, value):
+                self.assign_target(element, item)
 
     def visit_AugAssign(self, node):
         left = self.env[node.target.id]  # not visit, which won't read an `ast.Store()``
@@ -78,6 +76,10 @@ class MLIRVisitor(ast.NodeVisitor):
                 result = arith.AddIOp(left, right, results=[self.dtypes["int"]]).result
             case ast.Mult():
                 result = arith.MulIOp(left, right, results=[self.dtypes["int"]]).result
+            case ast.RShift():
+                result = arith.ShLIOp(left, right, results=[self.dtypes["int"]]).result
+            case ast.BitXor():
+                result = arith.XOrIOp(left, right, results=[self.dtypes["int"]]).result
             case _:
                 raise ValueError(node.op)
         self.env[node.target.id] = result
@@ -92,6 +94,14 @@ class MLIRVisitor(ast.NodeVisitor):
                 return arith.AddIOp(left, right, results=[self.dtypes["int"]]).result
             case ast.Mult():
                 return arith.MulIOp(left, right, results=[self.dtypes["int"]]).result
+            case ast.LShift():
+                return arith.ShLIOp(left, right, results=[self.dtypes["int"]]).result
+            case ast.RShift():
+                return arith.ShRUIOp(left, right, results=[self.dtypes["int"]]).result
+            case ast.BitXor():
+                return arith.XOrIOp(left, right, results=[self.dtypes["int"]]).result
+            case ast.BitAnd():
+                return arith.AndIOp(left, right, results=[self.dtypes["int"]]).result
             case _:
                 raise ValueError(node.op)
 
@@ -148,29 +158,8 @@ class MLIRVisitor(ast.NodeVisitor):
                 self.visit(child)
         self.env = restore_env
 
-        self._mlir_ciface(node)
-
-    def _mlir_ciface(self, node):
-        """_mlir_ciface_{name} wrapper for python ctypes"""
-        signature = ir.FunctionType.get(
-            inputs=[self.dtypes["pointer"]] * (len(node.args.args) + 1),
-            results=[],
-            context=self.context,
-        )
-        func_op = func.FuncOp(f"_mlir_ciface_{node.name}", signature)
-        args = {}
-        with ir.InsertionPoint(func_body := func_op.add_entry_block()):
-            result = func.CallOp(
-                [self.dtypes[node.returns.id]],
-                node.name,
-                [
-                    llvm.LoadOp(self.dtypes[arg.annotation.id], pointer)
-                    for arg, pointer in zip(node.args.args, func_body.arguments)
-                ],
-            )
-            # last arg was a pointer to the return value
-            llvm.StoreOp(result, func_body.arguments[-1])
-            func.ReturnOp([])
+    def visit_List(self, node):
+        return [self.visit(element) for element in node.elts]
 
     def visit_Module(self, node):
         """Maybe in the future I can compile modules at a time."""
@@ -189,3 +178,6 @@ class MLIRVisitor(ast.NodeVisitor):
             func.ReturnOp([])
         else:
             func.ReturnOp([self.visit(node.value)])
+
+    def visit_Tuple(self, node):
+        return tuple(self.visit(element) for element in node.elts)
