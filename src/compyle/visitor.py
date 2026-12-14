@@ -1,4 +1,5 @@
 import ast
+import warnings
 
 from mlir import ir
 from mlir.dialects import arith, func, llvm, scf
@@ -12,8 +13,9 @@ class MLIRVisitor(ast.NodeVisitor):
 
     env: dict[str, ir.Value]
 
-    def __init__(self, context: ir.Context, src=None):
+    def __init__(self, context: ir.Context, func=None):
         self.context = context
+        self.func = func
         Python.load()  # use python MLIR dialext
         self.dtypes = {
             "int": ir.IntegerType.get_signless(64),
@@ -21,10 +23,18 @@ class MLIRVisitor(ast.NodeVisitor):
             "pointer": llvm.PointerType.get(),
         }
         self.env = {}  # ssa variables
+        self.callees = {}
 
     def generic_visit(self, node):
         rich.print(f"TODO: {ast.dump(node, indent=4)}")
         super().generic_visit(node)
+
+    @staticmethod
+    def get_root_namespace():
+        op = ir.InsertionPoint.current.block.owner
+        while op.parent:
+            op = op.parent
+        return op.regions[0].blocks[0]
 
     @staticmethod
     def get_enclosing_namespace():
@@ -105,6 +115,34 @@ class MLIRVisitor(ast.NodeVisitor):
                 return arith.AndIOp(left, right, results=[self.dtypes["int"]]).result
             case _:
                 raise ValueError(node.op)
+
+    def visit_Call(self, node):
+        """We need to look up the actual callee and somehow inject it into the MLIR."""
+        if self.func.__closure__:
+            warnings.warn("compyle does not handle function closures")
+
+        # get real callee
+        name = node.func.id
+        if name in self.func.__globals__:
+            self.callees[name] = self.func.__globals__[name]
+        elif name in self.func.__builtins__:
+            self.callees[name] = self.func.__builtins__[name]
+        else:
+            raise NameError(name)
+
+        inputs = [self.visit(arg) for arg in node.args]
+
+        with ir.InsertionPoint(self.get_root_namespace()):
+            signature = ir.FunctionType.get(
+                inputs=[arg.type for arg in inputs],
+                # results=[self.dtypes["py_object"]],
+                results=[self.dtypes["int"]],
+            )
+            stub = func.FuncOp(name, signature)
+            stub.attributes["sym_visibility"] = ir.StringAttr.get("private")
+            stub.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
+
+        return func.CallOp([self.dtypes["int"]], name, inputs).result
 
     def visit_Constant(self, node):
         match node:

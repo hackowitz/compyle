@@ -22,8 +22,8 @@ PASSES = (
 
 def to_ast(func):
     """Get the AST for a function."""
-    return func if isinstance(func, ast.AST) else \
-        ast.parse(inspect.getsource(func.__code__))
+    (func._ast,) = ast.parse(inspect.getsource(func.__code__)).body
+    return func._ast
 
 
 def print_ast(func):
@@ -31,74 +31,43 @@ def print_ast(func):
     return func
 
 
-def to_mlir(
-        func=None,
-        passes: tuple = PASSES,
-        verify=True,
-        context: ir.Context | None = None,
-):
-
-    def wrapper(fun):
-        with (context or ir.Context()) as ctx, ir.Location.unknown():
-            visitor = MLIRVisitor(ctx)
-            module = ir.Module.create()
-            with ir.InsertionPoint(module.body):
-                visitor.visit(to_ast(fun))
-
-            if verify:
-                try:
-                    module.operation.verify()
-                except ir.MLIRError:
-                    module.dump()
-                    raise
-
-            if passes:
-                pm = PassManager.parse(f"builtin.module({','.join(passes)})")
-                pm.enable_verifier(True)
-                pm.run(module.operation)
-
-        return module
-
-    return wrapper if func is None else wrapper(func)
-
-
-def print_mlir(
-        func=None,
-        passes: tuple = PASSES,
-        verify=True,
-        context: ir.Context | None = None,
-):
-
-    def wrapper(fun):
-        to_mlir(fun, passes=passes, verify=verify, context=context).dump()
-        return fun
-    
-    return wrapper if func is None else wrapper(func)
-
-
-
 def jit(
-        func,
-        passes: tuple = PASSES,
-        verify=True,
-        context: ir.Context | None = None,
+    func,
+    passes: tuple = PASSES,
+    verify=True,
+    context: ir.Context | None = None,
 ):
     ## Make AST
-    tree, = ast.parse(inspect.getsource(func.__code__)).body
-    module = to_mlir(tree, passes=passes, verify=verify, context=context)
+    with context or ir.Context() as ctx, ir.Location.unknown():
+        visitor = MLIRVisitor(ctx, func)
+        module = ir.Module.create()
+        with ir.InsertionPoint(module.body):
+            visitor.visit(to_ast(func))
+
+        if verify:
+            try:
+                module.operation.verify()
+            except ir.MLIRError:
+                module.dump()
+                raise
+
+        if passes:
+            pm = PassManager.parse(f"builtin.module({','.join(passes)})")
+            pm.enable_verifier(True)
+            pm.run(module.operation)
 
     ## JIT Engine
     engine = ExecutionEngine(module)
+    for name, callee in visitor.callees.items():
+        engine.register_runtime(name, callee)
     if not (ptr := engine.raw_lookup(func.__name__)):
         raise RuntimeError(f"Could not find @{func.__name__}")
     prototype = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_void_p))
     cfunc = prototype(ptr)
 
-
     ## Python wrapper
 
-    nargs = len(tree.args.posonlyargs) + len(tree.args.args)
-    print(nargs)
+    nargs = len(func._ast.args.posonlyargs) + len(func._ast.args.args)
 
     @wraps(func)
     def wrapper(*values):
