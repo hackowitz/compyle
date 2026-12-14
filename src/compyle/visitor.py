@@ -2,12 +2,11 @@ import ast
 import warnings
 
 from mlir import ir
-from mlir.dialects import arith, func, llvm, scf
+from mlir.dialects import func, llvm, scf
 
 import rich
 
-from .dialect import Python, PyObject
-
+from . import dialect as py
 
 class MLIRVisitor(ast.NodeVisitor):
 
@@ -16,14 +15,14 @@ class MLIRVisitor(ast.NodeVisitor):
     def __init__(self, context: ir.Context, func=None):
         self.context = context
         self.func = func
-        Python.load()  # use python MLIR dialext
-        self.dtypes = {
-            "int": ir.IntegerType.get_signless(64),
-            "py_object": PyObject.get(),
-            "pointer": llvm.PointerType.get(),
-        }
+        py.Python.load()  # use python MLIR dialext
         self.env = {}  # ssa variables
         self.callees = {}
+
+        self.i64 = ir.IntegerType.get_signless(64)
+        self.py_object = py.PyObject.get()
+        self.int = py.PyInt.get()
+        self.pointer = llvm.PointerType.get()
 
     def generic_visit(self, node):
         rich.print(f"TODO: {ast.dump(node, indent=4)}")
@@ -84,40 +83,44 @@ class MLIRVisitor(ast.NodeVisitor):
             return  # TODO
         match node.op:
             case ast.Add():
-                result = arith.AddIOp(left, right, results=[self.dtypes["int"]]).result
+                result = py.iadd_op(left, right, result=self.py_object).result
             case ast.Mult():
-                result = arith.MulIOp(left, right, results=[self.dtypes["int"]]).result
+                result = py.imul_op(left, right, result=self.py_object).result
+            case ast.LShift():
+                result = py.ilshift_op(left, right, result=self.py_object).result
             case ast.RShift():
-                result = arith.ShLIOp(left, right, results=[self.dtypes["int"]]).result
+                result = py.irshift_op(left, right, result=self.py_object).result
             case ast.BitXor():
-                result = arith.XOrIOp(left, right, results=[self.dtypes["int"]]).result
+                result = py.ixor_op(left, right, result=self.py_object).result
             case _:
                 raise ValueError(node.op)
         self.env[node.target.id] = result
 
     def visit_BinOp(self, node):
-        left = self.visit(node.left)
-        right = self.visit(node.right)
-        if left is None or right is None:
+        lhs = self.visit(node.left)
+        rhs = self.visit(node.right)
+        if lhs is None or rhs is None:
             return  # TODO
         match node.op:
             case ast.Add():
-                return arith.AddIOp(left, right, results=[self.dtypes["int"]]).result
+                return py.add_op(lhs, rhs, result=self.py_object).result
             case ast.Mult():
-                return arith.MulIOp(left, right, results=[self.dtypes["int"]]).result
+                return py.mul_op(lhs, rhs, result=self.py_object).result
             case ast.LShift():
-                return arith.ShLIOp(left, right, results=[self.dtypes["int"]]).result
+                return py.lshift_op(lhs, rhs, result=self.py_object).result
             case ast.RShift():
-                return arith.ShRUIOp(left, right, results=[self.dtypes["int"]]).result
+                return py.rshift_op(lhs, rhs, result=self.py_object).result
             case ast.BitXor():
-                return arith.XOrIOp(left, right, results=[self.dtypes["int"]]).result
+                return py.xor_op(lhs, rhs, result=self.py_object).result
             case ast.BitAnd():
-                return arith.AndIOp(left, right, results=[self.dtypes["int"]]).result
+                return py.and_op(lhs, rhs, result=self.py_object).result
             case _:
                 raise ValueError(node.op)
 
     def visit_Call(self, node):
         """We need to look up the actual callee and somehow inject it into the MLIR."""
+        if self.func is None:
+            return
         if self.func.__closure__:
             warnings.warn("compyle does not handle function closures")
 
@@ -135,21 +138,19 @@ class MLIRVisitor(ast.NodeVisitor):
         with ir.InsertionPoint(self.get_root_namespace()):
             signature = ir.FunctionType.get(
                 inputs=[arg.type for arg in inputs],
-                # results=[self.dtypes["py_object"]],
-                results=[self.dtypes["int"]],
+                results=[self.py_object],
             )
             stub = func.FuncOp(name, signature)
             stub.attributes["sym_visibility"] = ir.StringAttr.get("private")
             stub.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
 
-        return func.CallOp([self.dtypes["int"]], name, inputs).result
+        return func.CallOp([self.int], name, inputs).result
 
     def visit_Constant(self, node):
-        match node:
-            case ast.Constant(value=int(value)):
-                return arith.ConstantOp(value=value, result=self.dtypes["int"])
-            case _:
-                raise ValueError(node)
+        value = ir.StringAttr.get(value=str(node.value))
+        # if type(node.value) is int:  # danger - subclasses can override builtins
+        #     return py.ConstIntOp(value=value, result=self.bigint)
+        return py.ConstantOp(value=value, result=self.py_object)
 
     def visit_For(self, node):
         # For now, I simply interpret a small choice of python builtins
@@ -182,12 +183,11 @@ class MLIRVisitor(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node):
         signature = ir.FunctionType.get(
-            inputs=[self.dtypes[arg.annotation.id] for arg in node.args.args],
-            results=[self.dtypes[node.returns.id]],
+            inputs=[self.py_object for _ in node.args.args],
+            results=[self.py_object],
             context=self.context,
         )
         func_op = func.FuncOp(node.name, signature)
-        # func_op.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
 
         restore_env = self.env.copy()
         with ir.InsertionPoint(func_body := func_op.add_entry_block()):

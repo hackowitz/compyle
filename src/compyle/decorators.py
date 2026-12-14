@@ -7,13 +7,15 @@ from mlir import ir
 from mlir.execution_engine import ExecutionEngine
 from mlir.passmanager import PassManager
 
+from . import rewrite
 from .visitor import MLIRVisitor
 
 PASSES = (
     "canonicalize",
     "cse",
+    # "convert_py_literals_to_arith",
     "convert-scf-to-cf",
-    "convert-cf-to-llvm,"
+    "convert-cf-to-llvm",
     "convert-func-to-llvm",
     "convert-arith-to-llvm",
     "reconcile-unrealized-casts",
@@ -44,6 +46,7 @@ def jit(
         with ir.InsertionPoint(module.body):
             visitor.visit(to_ast(func))
 
+        module.dump()
         if verify:
             try:
                 module.operation.verify()
@@ -52,10 +55,17 @@ def jit(
                 raise
 
         if passes:
-            pm = PassManager.parse(f"builtin.module({','.join(passes)})")
+            # pm = PassManager.parse(f"builtin.module({','.join(passes)})")
+            pm = PassManager("any")
+            pm.add(
+                rewrite.convert_py_literals_to_arith,
+                name="convert-py-literals-to-arith",
+            )
             pm.enable_verifier(True)
             pm.run(module.operation)
 
+    module.dump()
+    return module
     ## JIT Engine
     engine = ExecutionEngine(module)
     for name, callee in visitor.callees.items():
