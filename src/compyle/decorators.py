@@ -13,14 +13,15 @@ from .visitor import MLIRVisitor
 PASSES = (
     "canonicalize",
     "cse",
-    # "convert_py_literals_to_arith",
     "convert-scf-to-cf",
     "convert-cf-to-llvm",
+    # ("convert-py-literals-to-arith", rewrite.convert_py_literals_to_arith),
+    ("convert-py-magics-to-func", rewrite.convert_py_magics_to_func),
+    ("convert-py-object-to-llvm", rewrite.convert_py_object_to_llvm),
     "convert-func-to-llvm",
     "convert-arith-to-llvm",
     "reconcile-unrealized-casts",
 )
-
 
 def to_ast(func):
     """Get the AST for a function."""
@@ -41,9 +42,10 @@ def jit(
 ):
     ## Make AST
     with context or ir.Context() as ctx, ir.Location.unknown():
-        visitor = MLIRVisitor(ctx, func)
         module = ir.Module.create()
+        visitor = MLIRVisitor(ctx, func)
         with ir.InsertionPoint(module.body):
+            visitor.declare_capi_functions()
             visitor.visit(to_ast(func))
 
         module.dump()
@@ -57,15 +59,15 @@ def jit(
         if passes:
             # pm = PassManager.parse(f"builtin.module({','.join(passes)})")
             pm = PassManager("any")
-            pm.add(
-                rewrite.convert_py_literals_to_arith,
-                name="convert-py-literals-to-arith",
-            )
+            for pass_ in passes:
+                if isinstance(pass_, tuple):
+                    pm.add(pass_[1], name=pass_[0])
+                else:
+                    pm.add(pass_)
             pm.enable_verifier(True)
             pm.run(module.operation)
 
     module.dump()
-    return module
     ## JIT Engine
     engine = ExecutionEngine(module)
     for name, callee in visitor.callees.items():
