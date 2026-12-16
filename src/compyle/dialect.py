@@ -20,6 +20,7 @@ Int = ir.IntegerType[ctypes.sizeof(ctypes.c_int) * 8]
 
 # fmt: off
 for returns, name, args in (
+    ## PyNumber_*
     (Int, "PyNumber_Check", {"o": PyObject}),
     (PyObject , "PyNumber_Add", {"o1": PyObject, "o2": PyObject}),
     (PyObject , "PyNumber_Subtract", {"o1": PyObject, "o2": PyObject}),
@@ -57,6 +58,37 @@ for returns, name, args in (
     (PyObject , "PyNumber_InPlaceXor", {"o1": PyObject, "o2": PyObject}),
     (PyObject , "PyNumber_InPlaceOr", {"o1": PyObject, "o2": PyObject}),
     (PyObject , "PyNumber_ToBase", {"n": PyObject, "base": Int}),
+    ## TODO: the rest of PyLong_*
+    (PyObject, "PyLong_FromLongLong", {"value": ir.IntegerType[64]}),
+    (ir.IntegerType[64], "PyLong_AsLongLong", {"value": PyObject}),
+    ## TODO: the rest of PyObject_*
+    (PyObject, "PyObject_CallNoArgs", {"func": PyObject}),
+    (PyObject, "PyObject_Call", {"callable": PyObject}),
+    (PyObject, "PyObject_CallObject", {"callable": PyObject}),
+    (PyObject, "PyObject_CallFunction", {"callable": PyObject}),
+    (PyObject, "PyObject_CallMethod", {"ob": PyObject}),
+    (PyObject, "PyObject_CallFunctionObjArgs", {"callable": PyObject}),
+    (PyObject, "PyObject_CallMethodObjArgs", {"obj": PyObject, "name": PyObject}),
+    (PyObject, "PyObject_Type", {"o": PyObject}),
+    (Py_ssize_t, "PyObject_Size", {"o": PyObject}),
+    (Py_ssize_t, "PyObject_Length", {"o": PyObject}),
+    (PyObject, "PyObject_GetItem", {"o": PyObject, "key": PyObject}),
+    (Int, "PyObject_SetItem", {"o": PyObject, "key": PyObject, "v": PyObject}),
+    # (Int, "PyObject_DelItemString", {"o": PyObject, const char *key}), # TODO: const char
+    (Int, "PyObject_DelItem", {"o": PyObject, "key": PyObject}),
+    (PyObject, "PyObject_Format", {"ob": PyObject}),
+    (PyObject, "PyObject_GetIter", {"o": PyObject}),
+    (PyObject, "PyObject_GetAIter", {"o": PyObject}),
+    (Int, "PyObject_IsInstance", {"object": PyObject, "typeorclass": PyObject}),
+    (Int, "PyObject_IsSubclass", {"object": PyObject, "typeorclass": PyObject}),
+    (PyObject, "PyObject_CallOneArg", {"func": PyObject, "arg": PyObject}),
+    (Py_ssize_t, "PyObject_LengthHint", {"o": PyObject, "mlir_unnamed": Py_ssize_t}),
+    (Int, "PyObject_Not", {"o": PyObject}),
+    
+    # TODO: vectorcall
+    # (PyObject, "Vectorcall", {"callable": PyObject, "const": PyObject, *args, "nargsf": size_t, "kwnames": PyObject}),
+    # (PyObject, "VectorcallMethod", {"callable": PyObject, "const": PyObject, *args, "nargsf": size_t, "kwnames": PyObject}),
+    # (PyObject, "VectorcallDict", {"callable": PyObject, "const": PyObject, *args, "nargsf": size_t, "kwargs": PyObjec}),
 ):
     # fmt: on
     ## define class dynamically
@@ -76,7 +108,7 @@ for returns, name, args in (
                 ctypes.c_void_p,
             ),
         },
-        name=funcname,
+        name=funcname.lower(),
     )
     globals()[typename] = klass
 

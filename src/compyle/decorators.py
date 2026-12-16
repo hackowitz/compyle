@@ -2,6 +2,7 @@ import ast
 import ctypes
 from functools import wraps
 import inspect
+import sys
 
 from mlir import ir
 from mlir.execution_engine import ExecutionEngine
@@ -15,9 +16,10 @@ PASSES = (
     "cse",
     "convert-scf-to-cf",
     "convert-cf-to-llvm",
+    ("convert-py-constant-to-arith", rewrite.convert_py_constant_to_arith),
     # ("convert-py-literals-to-arith", rewrite.convert_py_literals_to_arith),
     ("convert-py-magics-to-func", rewrite.convert_py_magics_to_func),
-    ("convert-py-object-to-llvm", rewrite.convert_py_object_to_llvm),
+    # ("convert-py-object-to-llvm", rewrite.convert_py_object_to_llvm),
     "convert-func-to-llvm",
     "convert-arith-to-llvm",
     "reconcile-unrealized-casts",
@@ -48,12 +50,12 @@ def jit(
             visitor.declare_capi_functions()
             visitor.visit(to_ast(func))
 
-        module.dump()
         if verify:
             try:
                 module.operation.verify()
             except ir.MLIRError:
                 module.dump()
+                sys.stderr.flush()
                 raise
 
         if passes:
