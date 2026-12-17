@@ -190,9 +190,10 @@ class MLIRVisitor(ast.NodeVisitor):
             for ast_arg, mlir_arg in zip(node.args.args, func_body.arguments):
                 # self.env[ast_arg.arg] = mlir_arg
                 self.env[ast_arg.arg] = builtin.UnrealizedConversionCastOp(
-                    [self.pointer],
+                    [self.py_object],
                     [mlir_arg],
                 )
+
             for child in node.body:
                 self.visit(child)
         self.env = restore_env
