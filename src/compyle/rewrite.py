@@ -1,7 +1,7 @@
 import ast
 
 from mlir import ir
-from mlir.dialects import arith, func, llvm
+from mlir.dialects import arith, func, llvm, builtin
 from mlir.rewrite import (
     RewritePatternSet,
     TypeConverter,
@@ -12,7 +12,7 @@ from mlir.rewrite import (
     apply_partial_conversion,
 )
 
-from . import dialect as py
+from . import dialect as py, util
 
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
@@ -30,72 +30,59 @@ def defining_op(value):
     return value.owner.opview
 
 
-def lower_literal_to_i64(op, rewriter):
-    """Rewrite to_i64(int_constant(...)) to an arith.constant."""
-
-    # Check the result type before producing an i64 replacement.
-    if op.result.type != i64:
-        return False
-    assume = defining_op(op.input)
-    if not isinstance(assume, py.AssumeIntOp):
-        return False
-    literal = defining_op(assume.input)
-    if not isinstance(literal, py.IntConstantOp):
-        return False
-
-    value = int(ir.StringAttr(literal.value).value)
-
-    if not I64_MIN <= value <= I64_MAX:
-        return False
-
-    i64 = ir.IntegerType.get_signless(64)
-    with rewriter.ip:
-        constant = arith.ConstantOp(
-            i64,
-            ir.IntegerAttr.get(i64, value),
-            loc=op.location,
-        )
-
-    rewriter.replace_op(op, constant)
-
-
-def convert_py_literals_to_arith(module_op, pass_):
-    patterns = RewritePatternSet()
-    patterns.add(py.IntToI64Op, lower_literal_to_i64)
-    apply_patterns_and_fold_greedily(module_op, patterns.freeze())
-
-
-def lower_magic_to_func(op, adaptor, converter, rewriter):
+def lower_magic_to_func(op, adaptor, converter, rewriter) -> bool:
     """python.AddOp(%a, %b) becomes func.call @PyNumber_Add(%a, %b)"""
     match op:
-        case py.Python.Operation(cpython_name=name, cpython_args=args):
+        case py.Python.Operation(cpython_name=name):
             with rewriter.ip:
-                print("rewriting", op, flush=True)
+                util.declare_capi_function(op)
+                # print("lower_magic_to_func", flush=True)
+                # print("    from:", op, flush=True)
                 call = func.CallOp(
-                    [converter.convert_type(op.result.type)],
+                    [
+                        converter.convert_type(result.type)
+                        for result in op.operation.results
+                    ],
                     name,
-                    [getattr(op, arg) for arg in args],
+                    list(adaptor.operands),
                     loc=op.location,
                 )
-                print("now", call, flush=True)
-            rewriter.replace_op(op, call)
+                # print("      to:", call, flush=True)
+                pyobject = builtin.UnrealizedConversionCastOp(
+                    list(op.results.types),
+                    list(call.results),
+                    loc=op.location,
+                )
+                # print("    then cast:", pyobject)
+                rewriter.replace_op(op, pyobject)
             return False  # rewrite succeeded
     return True  # no rewrite
 
 
 def convert_py_magics_to_func(module_op, pass_):
-    # function calls cast py objects to llvm pointers
     pointer = llvm.PointerType.get()
     py_object = py.PyObject.get()
+
+    # local function closure ensures python objects are not garbage collected during C calls
+    def pyobject_to_pointer(t: py.PyObject) -> llvm.PointerType:
+        return pointer if t == py_object else t
+
+    # explicitly allow py_object to be lowered 1:1 to an LLVM pointer
     converter = TypeConverter()
-    convert = lambda t: pointer if t == py_object else t  # local to avoid gc
-    converter.add_conversion(convert)
+    converter.add_conversion(pyobject_to_pointer)
 
     patterns = RewritePatternSet()
     for op in py.Python.operations:
         patterns.add_conversion(op, lower_magic_to_func, converter)
-    raise NotImplementedError("fix partial conversion signature")
-    apply_partial_conversion(module_op, patterns.freeze())
+
+    target = ConversionTarget()
+    for op in py.Python.operations:
+        target.add_illegal_op(op)
+
+    config = ConversionConfig()
+    config.build_materializations = False
+
+    apply_partial_conversion(module_op, target, patterns.freeze(), config)
 
 
 def lower_py_constant(op, rewriter):
@@ -115,14 +102,20 @@ def lower_py_constant(op, rewriter):
         number = arith.ConstantOp(
             value=ir.IntegerAttr.get(i64, value), result=i64, loc=op.location
         )
-        boxed = func.CallOp(
-            [op.result.type],
+        util.declare_capi_function(py.FromLongLongOp)
+        call = func.CallOp(
+            [llvm.PointerType.get()],
             "PyLong_FromLongLong",
             [number.result],
             loc=op.location,
         )
-
-    rewriter.replace_op(op, boxed)
+        pyobject = builtin.UnrealizedConversionCastOp(
+            list(op.results.types),
+            list(call.results),
+            loc=op.location,
+        )
+        # FIXME: and then figure out how to play nice with GC
+    rewriter.replace_op(op, pyobject)
     return None  # Rewrite succeeded.
 
 
@@ -144,24 +137,51 @@ def convert_py_constant_to_arith(module_op, pass_):
 #     apply_patterns_and_fold_greedily(module_op, patterns.freeze())
 
 
-# def convert_py_object_to_llvm(module_op, pass_):
-#     pointer = llvm.PointerType.get()
-#     py_object = py.PyObject.get()
+def convert_py_object_to_llvm(module_op, pass_):
 
-#     converter = TypeConverter()
-#     converter.add_conversion(lambda t: pointer if t == py_object else t)
+    pointer = llvm.PointerType.get()
+    py_object = py.PyObject.get()
 
-#     patterns = RewritePatternSet()
-#     # Add conversion patterns here. Each pattern must rebuild its operation
-#     # with converted operands and result types:
-#     # patterns.add_conversion(py.SomeOp, convert_some_op, converter)
+    # local function closure ensures python objects are not garbage collected during C calls
+    def pyobject_to_pointer(t: py.PyObject) -> llvm.PointerType:
+        return pointer if t == py_object else t
 
-#     target = ConversionTarget()
+    # explicitly allow py_object to be lowered 1:1 to an LLVM pointer
+    converter = TypeConverter()
+    converter.add_conversion(pyobject_to_pointer)
 
-#     # Once you have patterns for the py operations you want to lower:
-#     # target.add_illegal_op(py.SomeOp)
+    # TODO: I'm still not exactly sure what happens here
+    patterns = RewritePatternSet()
+    patterns.add_conversion(
+        py.Python.Operation, replace_pyobjects_with_pointers, converter
+    )
 
-#     config = ConversionConfig()
-#     config.build_materializations = False
+    target = ConversionTarget()
+    target.add_illegal_op(py.Python.Operation)  # does this include all subclasses?
 
-#     apply_partial_conversion(module_op, target, patterns.freeze(), config)
+    config = ConversionConfig()
+    config.build_materializations = False
+
+    apply_partial_conversion(module_op, target, patterns.freeze(), config)
+
+
+def replace_pyobjects_with_pointers(op, adaptor, converter, rewriter) -> bool:
+    """The callable to use for matching and rewriting, which takes an operation,
+    its adaptor, the type converter and a pattern rewriter.
+
+    The match is considered successful iff the callable returns a falsy value.
+    """
+
+    operands = list(adaptor.operands)
+    result_types = [
+        converter.convert_type(result.type) for result in op.operation.results
+    ]
+    if any(t is None for t in result_types):
+        return True  # Conversion failed; no rewrite performed.
+
+    if isinstance(op, py.Python.Operation):
+        with rewriter.ip:
+            return False  # TODO: replace instance attributes from PyObject to llvm.PointerType
+            # Can I change it inpace or do I have to rewriter.replace(..., op, new)?
+            # DO I have to change the class type hints to allow either type?
+    return True  # no rewrite

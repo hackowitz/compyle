@@ -1,6 +1,6 @@
 import ast
 import ctypes
-from functools import wraps
+from functools import partial, wraps
 import inspect
 import sys
 
@@ -8,6 +8,7 @@ from mlir import ir
 from mlir.execution_engine import ExecutionEngine
 from mlir.passmanager import PassManager
 
+from . import dialect as py
 from . import rewrite
 from .visitor import MLIRVisitor
 
@@ -37,17 +38,22 @@ def print_ast(func):
 
 
 def jit(
-    func,
+    func=None,
     passes: tuple = PASSES,
     verify=True,
     context: ir.Context | None = None,
+    dry_run: bool = False,
 ):
+    if func is None:
+        return partial(
+            jit, passes=passes, verify=verify, context=context, dry_run=dry_run
+        )
     ## Make AST
     with context or ir.Context() as ctx, ir.Location.unknown():
         module = ir.Module.create()
         visitor = MLIRVisitor(ctx, func)
         with ir.InsertionPoint(module.body):
-            visitor.declare_capi_functions()
+            # visitor.declare_capi_functions()
             visitor.visit(to_ast(func))
 
         if verify:
@@ -59,7 +65,6 @@ def jit(
                 raise
 
         if passes:
-            # pm = PassManager.parse(f"builtin.module({','.join(passes)})")
             pm = PassManager("any")
             for pass_ in passes:
                 if isinstance(pass_, tuple):
@@ -68,35 +73,37 @@ def jit(
                     pm.add(pass_)
             pm.enable_verifier(True)
             pm.run(module.operation)
+            pm.enable_ir_printing(print_after_failure=True, print_after_change=True)
+    if dry_run:
+        module.dump()
+        return func
 
-    module.dump()
     ## JIT Engine
     engine = ExecutionEngine(module)
-    for name, callee in visitor.callees.items():
-        engine.register_runtime(name, callee)
+    # for name, callee in visitor.callees.items():
+    # engine.register_runtime(name, callee)
+    for op in py.Python.operations:
+        if hasattr(op, "cpython_impl"):
+            engine.register_runtime(op.cpython_name, op.cpython_impl)
     if not (ptr := engine.raw_lookup(func.__name__)):
         raise RuntimeError(f"Could not find @{func.__name__}")
-    prototype = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_void_p))
+    # CFUNCTYPE would release the GIL
+    prototype = ctypes.PYFUNCTYPE(None, ctypes.POINTER(ctypes.c_void_p))
     cfunc = prototype(ptr)
 
     ## Python wrapper
 
-    nargs = len(func._ast.args.posonlyargs) + len(func._ast.args.args)
-
     @wraps(func)
     def wrapper(*values):
-        nonlocal engine, cfunc, nargs
-
-        inputs = [ctypes.c_int64(value) for value in values]
-        result = ctypes.c_int64()
+        nonlocal engine, cfunc
+        py_objects = (
+            *(ctypes.py_object(value) for value in values),
+            (result := ctypes.py_object()),
+        )
 
         # Each entry points to storage for an argument or the result.
-        args = (ctypes.c_void_p * (nargs + 1))(
-            *(
-                ctypes.cast(ctypes.pointer(value), ctypes.c_void_p)
-                for value in inputs
-            ),
-            ctypes.cast(ctypes.pointer(result), ctypes.c_void_p),
+        args = (ctypes.c_void_p * len(py_objects))(
+            *(ctypes.cast(ctypes.pointer(obj), ctypes.c_void_p) for obj in py_objects)
         )
         cfunc(args)
         return result.value

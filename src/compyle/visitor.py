@@ -3,12 +3,11 @@ from typing import Any
 import warnings
 
 from mlir import ir
-from mlir.dialects import func, llvm, scf
+from mlir.dialects import builtin, func, llvm, scf
 
 import rich
 
-from . import dialect as py
-
+from . import dialect as py, util
 
 class MLIRVisitor(ast.NodeVisitor):
 
@@ -23,31 +22,11 @@ class MLIRVisitor(ast.NodeVisitor):
 
         self.i64 = ir.IntegerType.get_signless(64)
         self.py_object = py.PyObject.get()
-        self.int = py.PyInt.get()
         self.pointer = llvm.PointerType.get()
 
     def generic_visit(self, node):
         rich.print(f"TODO: {ast.dump(node, indent=4)}")
         super().generic_visit(node)
-
-    @staticmethod
-    def get_root_namespace():
-        op = ir.InsertionPoint.current.block.owner
-        while op.parent:
-            op = op.parent
-        return op.regions[0].blocks[0]
-
-    @staticmethod
-    def get_enclosing_namespace():
-        op = ir.InsertionPoint.current.block.owner
-        while op:
-            if isinstance(op, func.FuncOp) or op.name in {
-                "func.func",
-                "builtin.module",
-            }:
-                return op.regions[0].blocks[0]
-            op = op.parent
-        raise ValueError(f"unowned op: {ir.InsertionPoint.current.block.owner.name}")
 
     def get_carried_names(self, *nodes: ast.AST) -> set[str]:
         """Names defined outside loop but used inside loop."""
@@ -131,7 +110,7 @@ class MLIRVisitor(ast.NodeVisitor):
         if lhs is None or rhs is None:
             return  # TODO
         dtype = self.operator[type(node.op)]  # or die trying
-        (result,) = self.concrete_results(dtype)
+        (result,) = util.concrete_results(dtype)
         return dtype(lhs, rhs, result=result).result
 
     def visit_Call(self, node):
@@ -163,47 +142,11 @@ class MLIRVisitor(ast.NodeVisitor):
 
         return func.CallOp([self.int], name, inputs).result
 
-    def concrete_type(self, constraint):
-        if constraint is py.PyObject:
-            return self.py_object
-            # return self.pointer
-        if constraint == ir.IntegerType[32]:
-            return ir.IntegerType.get_signless(32)
-        if constraint == ir.IntegerType[64]:
-            return ir.IntegerType.get_signless(64)
-        raise ValueError(constraint)
-
-    def concrete_inputs(self, op: py.Python.Operation) -> list:
-        return [
-            self.concrete_type(arg)
-            for operand in op.cpython_args
-            for arg in op.__annotations__[operand].__args__
-        ]
-
-    def concrete_results(self, op: py.Python.Operation) -> list:
-        return [
-            self.concrete_type(arg) for arg in op.__annotations__["result"].__args__
-        ]
-
-    def declare_capi_functions(self):
-        with ir.InsertionPoint(self.get_root_namespace()):
-            for op in py.Python.operations:
-                if name := getattr(op, "cpython_name", None):
-
-                    signature = ir.FunctionType.get(
-                        inputs=self.concrete_inputs(op),
-                        results=self.concrete_results(op),
-                    )
-
-                    stub = func.FuncOp(name, signature)
-                    stub.attributes["sym_visibility"] = ir.StringAttr.get("private")
-                    stub.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
-
     def visit_Constant(self, node):
         value = ir.StringAttr.get(value=str(node.value))
         # if type(node.value) is int:  # danger - subclasses can override builtins
         #     return py.ConstIntOp(value=value, result=self.bigint)
-        return py.ConstantOp(value=value, result=self.py_object)
+        return py.ConstantOp(value=value, result=self.py_object).result
 
     def visit_For(self, node):
         # For now, I simply interpret a small choice of python builtins
@@ -236,8 +179,8 @@ class MLIRVisitor(ast.NodeVisitor):
 
     def visit_FunctionDef(self, node):
         signature = ir.FunctionType.get(
-            inputs=[self.py_object for _ in node.args.args],
-            results=[self.py_object],
+            inputs=[self.pointer for _ in node.args.args],
+            results=[self.pointer],
             context=self.context,
         )
         func_op = func.FuncOp(node.name, signature)
@@ -245,7 +188,11 @@ class MLIRVisitor(ast.NodeVisitor):
         restore_env = self.env.copy()
         with ir.InsertionPoint(func_body := func_op.add_entry_block()):
             for ast_arg, mlir_arg in zip(node.args.args, func_body.arguments):
-                self.env[ast_arg.arg] = mlir_arg
+                # self.env[ast_arg.arg] = mlir_arg
+                self.env[ast_arg.arg] = builtin.UnrealizedConversionCastOp(
+                    [self.pointer],
+                    [mlir_arg],
+                )
             for child in node.body:
                 self.visit(child)
         self.env = restore_env
@@ -269,7 +216,11 @@ class MLIRVisitor(ast.NodeVisitor):
         if node.value is None:
             func.ReturnOp([])
         else:
-            func.ReturnOp([self.visit(node.value)])
+            pointer = builtin.UnrealizedConversionCastOp(
+                [self.pointer],
+                [self.visit(node.value)],
+            ).result
+            func.ReturnOp([pointer])
 
     def visit_Tuple(self, node):
         return tuple(self.visit(element) for element in node.elts)
@@ -284,5 +235,5 @@ class MLIRVisitor(ast.NodeVisitor):
     def visit_UnaryOp(self, node: ast.UnaryOp) -> Any:
         operand = self.visit(node.operand)
         dtype = self.unaryop[type(node.op)]  # or die trying
-        (result,) = self.concrete_results(dtype)
+        (result,) = util.concrete_results(dtype)
         return dtype(operand, result=result).result

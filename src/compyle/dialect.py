@@ -120,37 +120,3 @@ del returns, name, args, domain, funcname, typename, klass
 class ConstantOp(Python.Operation, name="constant"):
     value: ir.StringAttr
     result: Result[PyObject]
-
-
-# %% lowering: object -> int -> i64
-
-
-class PyInt(Python.Type, name="int"): ...
-
-
-class ConstIntOp(Python.Operation, name="constint"):
-    """I will die before I stop making opaque puns."""
-
-    value: ir.StringAttr
-    result: Result[PyInt]
-
-
-class AssumeIntOp(Python.Operation, name="assume_int"):
-    # Semantics: the caller has proved that input is an exact Python int.
-    # This operation does not itself insert a runtime check.
-    input: Operand[PyObject]
-    result: Result[PyInt]
-
-
-class IntToI64Op(Python.Operation, name="int_to_i64"):
-    # Semantics: convert a Python int known to fit in signed i64.
-    input: Operand[PyInt]
-    result: Result[ir.IntegerType]
-
-
-# %% Cast python objects to and from MLIR primitives
-
-
-class BigIntToI64(Python.Operation, name="to_i64"):
-    input: Operand[PyObject]
-    result: Result[ir.IntegerType]
