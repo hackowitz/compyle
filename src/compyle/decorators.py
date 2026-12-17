@@ -3,6 +3,7 @@ import ctypes
 from functools import partial, wraps
 import inspect
 import sys
+from textwrap import dedent
 
 from mlir import ir
 from mlir.execution_engine import ExecutionEngine
@@ -28,7 +29,7 @@ PASSES = (
 
 def to_ast(func):
     """Get the AST for a function."""
-    (func._ast,) = ast.parse(inspect.getsource(func.__code__)).body
+    (func._ast,) = ast.parse(dedent(inspect.getsource(func.__code__))).body
     return func._ast
 
 
