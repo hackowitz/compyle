@@ -28,16 +28,6 @@ class MLIRVisitor(ast.NodeVisitor):
         rich.print(f"TODO: {ast.dump(node, indent=4)}")
         super().generic_visit(node)
 
-    def get_carried_names(self, *nodes: ast.AST) -> set[str]:
-        """Names defined outside loop but used inside loop."""
-
-        return set(
-            child.id
-            for node in nodes
-            for child in ast.walk(node)
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
-        ).intersection(self.env)
-
     ##% visitors %##
 
     def visit_AnnAssign(self, node):
@@ -130,17 +120,17 @@ class MLIRVisitor(ast.NodeVisitor):
             raise NameError(name)
 
         inputs = [self.visit(arg) for arg in node.args]
-
-        with ir.InsertionPoint(self.get_root_namespace()):
+        input_types = [arg.type for arg in inputs]
+        with ir.InsertionPoint(util.get_root_namespace()):
             signature = ir.FunctionType.get(
-                inputs=[arg.type for arg in inputs],
+                inputs=input_types,
                 results=[self.py_object],
             )
             stub = func.FuncOp(name, signature)
             stub.attributes["sym_visibility"] = ir.StringAttr.get("private")
             stub.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
 
-        return func.CallOp([self.int], name, inputs).result
+        return func.CallOp([self.py_object], name, inputs).result
 
     def visit_Constant(self, node):
         value = ir.StringAttr.get(value=str(node.value))
@@ -150,32 +140,29 @@ class MLIRVisitor(ast.NodeVisitor):
 
     def visit_For(self, node):
         # For now, I simply interpret a small choice of python builtins
-        carried = self.get_carried_names(*node.body)
-        iter_args = [self.env[name] for name in carried]
+        carried_names = set(
+            child.id
+            for region in node.body
+            for child in ast.walk(region)
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+        ).intersection(self.env)
+        carried_values = lambda: [self.env[name] for name in carried_names]
+        carried_types = lambda: [value.type for value in carried_values()]
+        print("debug", carried_names)
 
-        match node.iter:
-            case ast.Call(func=ast.Name(id="range")):
-                # hand-craft the function signature? Maybe this should be done elsewhere
-                args = [self.visit(arg) for arg in node.iter.args]
-                if len(args) == 1:
-                    args.insert(0, self.visit(ast.Constant(0)))
-                if len(args) == 2:
-                    args.append(self.visit(ast.Constant(1)))
-                loop = scf.ForOp(*args, iter_args=iter_args)
-            case _:
-                raise TypeError(node.iter)
-
-        with ir.InsertionPoint(loop.body):
+        loop = py.ForOp(self.visit(node.iter), carried_values(), carried_types())
+        loop.body.blocks.append(self.py_object, *carried_types())
+        with ir.InsertionPoint(body := loop.body.blocks[0]):
             if isinstance(node.target, ast.Name):
-                self.env[node.target.id] = loop.induction_variable
-            for name, arg in zip(carried, loop.inner_iter_args):
+                # TODO: scf-like induction variable?
+                self.env[node.target.id] = body.arguments[0]
+            for name, arg in zip(carried_names, body.arguments[1:]):
                 self.env[name] = arg
             for child in node.body:
                 self.visit(child)
-            scf.YieldOp([self.env[name] for name in carried])
-
+            py.YieldControlOp(args=carried_values())
         # in python, vars defined inside loops exist outside the loops too.
-        self.env.update(zip(carried, loop.results))
+        self.env.update(zip(carried_names, loop.results))
 
     def visit_FunctionDef(self, node):
         signature = ir.FunctionType.get(
@@ -192,7 +179,7 @@ class MLIRVisitor(ast.NodeVisitor):
                 self.env[ast_arg.arg] = builtin.UnrealizedConversionCastOp(
                     [self.py_object],
                     [mlir_arg],
-                )
+                ).result
 
             for child in node.body:
                 self.visit(child)

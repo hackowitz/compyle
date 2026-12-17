@@ -32,21 +32,11 @@ def concrete_type(constraint, pyobject=py.PyObject):
 
 
 def concrete_inputs(op: py.Python.Operation, pyobject=py.PyObject) -> list:
-    inputs = [
-        # concrete_type(operand.constraint)
+    return [
         concrete_type(arg, pyobject)
-        # for operand in op.__annotations__.values()
         for operand in op.cpython_args
-        # if isinstance(operand, ext.OperandDef)
         for arg in op.__annotations__[operand].__args__
     ]
-    # if isinstance(op, type) else [
-    #     pyobject if operand.type is py.PyObject else operand.type
-    #     for operand in op.operands
-    # # ]
-    # print("debug", op.__annotations__, flush=True)
-    # print("debug", inputs, flush=True)
-    return inputs
 
 
 def concrete_results(op: py.Python.Operation, pyobject=py.PyObject) -> list:
@@ -68,6 +58,3 @@ def declare_capi_function(op):
         stub.attributes["sym_visibility"] = ir.StringAttr.get("private")
         stub.attributes["llvm.emit_c_interface"] = ir.UnitAttr.get()
         return False
-
-
-    

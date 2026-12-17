@@ -1,7 +1,7 @@
 import ast
 
 from mlir import ir
-from mlir.dialects import arith, func, llvm, builtin
+from mlir.dialects import arith, func, llvm, builtin, scf
 from mlir.rewrite import (
     RewritePatternSet,
     TypeConverter,
@@ -16,11 +16,6 @@ from . import dialect as py, util
 
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
-
-
-# as in https://docs.python.org/3/c-api/
-# or `$ grep -r 'PyAPI_FUNC' ../cpython --include "abstract.h"`
-BUILTINS = {}
 
 
 def defining_op(value):
@@ -125,18 +120,6 @@ def convert_py_constant_to_arith(module_op, pass_):
     apply_patterns_and_fold_greedily(module_op, patterns.freeze())
 
 
-# def convert_py_to_llvm(op, rewriter):
-#     ptr_type = llvm.PointerType.get()
-#     py_object_type = py.PyObject.get()
-#     converter = TypeConverter()
-
-
-# def convert_py_object_to_llvm(module_op, pass_):
-#     patterns = RewritePatternSet()
-#     patterns.add(py.ConstantOp, convert_py_to_llvm)
-#     apply_patterns_and_fold_greedily(module_op, patterns.freeze())
-
-
 def convert_py_object_to_llvm(module_op, pass_):
 
     pointer = llvm.PointerType.get()
@@ -185,3 +168,85 @@ def replace_pyobjects_with_pointers(op, adaptor, converter, rewriter) -> bool:
             # Can I change it inpace or do I have to rewriter.replace(..., op, new)?
             # DO I have to change the class type hints to allow either type?
     return True  # no rewrite
+
+
+def lower_py_for(op, rewriter):
+    """
+    "py.for"(%4, %2, %1) ({
+    ^bb0(%arg1: !py.object, %arg2: !py.object, %arg3: !py.object):
+      %6 = "py.add"(%1, %2) : (!py.object, !py.object) -> !py.object
+      "py.cf_yield"(%6, %2) {operandSegmentSizes = array<i32: 2>} : (!py.object, !py.object) -> ()
+    }) {operandSegmentSizes = array<i32: 1, 2>} : (!py.object, !py.object, !py.object) -> ()
+    """
+    print("py.for->scf:", flush=True)
+    carried_types = [carried.type for carried in op.carried]
+    result_types = [
+        *carried_types,
+        op.body.blocks[0].arguments[0].type,  # PyObject loop variable
+    ]
+
+    with rewriter.ip:
+        # PyAPI_FUNC(PyObject *) PyObject_GetIter(PyObject *);
+        iterator = py.GetIterOp(
+            op.iterable, result=py.PyObject.get(), loc=op.location
+        ).result
+        loop = scf.WhileOp(
+            results_=result_types,
+            inits=list(op.carried),
+            loc=op.location,
+        )
+
+    # The loop condition gets the next iterator element and breaks on nullptr
+    before = loop.before.blocks.append(*carried_types)
+    with ir.InsertionPoint(before):
+        loop_value = py.NextOp(iterator, result=py.PyObject.get(), loc=op.location)
+        ok = py.IsNotNULLOp(loop_value.result, result=ir.IntegerType.get(1))
+        scf.ConditionOp(ok.result, [*before.arguments, loop_value], loc=op.location)
+
+    after = loop.after.blocks.append(*result_types)
+    with ir.InsertionPoint(after):
+        clone_with_ssa_mapping(op, after)
+    rewriter.replace_op(op, list(loop.results)[:-1])
+
+
+def clone_with_ssa_mapping(for_op, block):
+    old_body = for_op.body.blocks[0]
+    old_ops = list(old_body.operations)
+
+    if not old_ops:
+        return
+
+    body_ops = [view.operation for view in old_ops[:-1]]
+
+    old_args = list(old_body.arguments)
+    new_args = list(block.arguments)
+
+    if len(old_args) != len(new_args):
+        raise ValueError("py.for and scf.while body argument counts differ")
+
+    # [*items, *carried] -> [*carried, *items]
+    nitems = 1  # iterators yield a single pyobject (even if it's a tuple)
+    value_map = {
+        **dict(zip(old_args[:nitems], new_args[-nitems:])),
+        **dict(zip(old_args[nitems:], new_args[:-nitems])),
+    }
+
+    with ir.InsertionPoint(block):
+        for old_op in body_ops:
+            new_op = old_op.clone()
+            for i, operand in enumerate(list(new_op.operands)):
+                new_op.operands[i] = value_map.get(operand, operand)
+            value_map.update(zip(old_op.results, new_op.results))
+
+        old_yield = old_ops[-1].operation
+        # if not isinstance(old_yield, py.YieldControlOp):
+        #     raise ValueError("py.for body must end in py.yield")
+
+        # Map the values that py.yield passed to the next iteration.
+        scf.YieldOp([value_map.get(value, value) for value in old_yield.operands])
+
+
+def convert_py_for_to_scf(module_op, pass_):
+    patterns = RewritePatternSet()
+    patterns.add(py.ForOp, lower_py_for)
+    apply_patterns_and_fold_greedily(module_op, patterns.freeze())
